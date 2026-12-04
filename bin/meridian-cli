@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# meridian-cli — manage the local edge-link service.
+set -uo pipefail
+
+MD_PREFIX="${MD_PREFIX:-/usr/local/meridian}"
+for f in common deps config qr service; do
+  # shellcheck disable=SC1090
+  . "$MD_PREFIX/lib/$f.sh" 2>/dev/null || { echo "meridian is not installed at $MD_PREFIX" >&2; exit 1; }
+done
+
+usage() {
+  cat <<USAGE
+${C_BOLD}meridian-cli${C_RESET} — local service behind an edge link
+
+${C_BOLD}usage:${C_RESET} meridian-cli <command>
+
+  ${C_BOLD}status${C_RESET}         service state, mode, current hostname
+  ${C_BOLD}start${C_RESET}          start the service
+  ${C_BOLD}stop${C_RESET}           stop the service
+  ${C_BOLD}restart${C_RESET}        restart (instant mode: gets a NEW hostname)
+  ${C_BOLD}link${C_RESET}           print the share URI
+  ${C_BOLD}qr${C_RESET}             print the URI as a scannable QR code
+  ${C_BOLD}client${C_RESET}         print the client config JSON
+  ${C_BOLD}log${C_RESET} [-f] [what]  show logs (what: daemon|core|edge|access|error)
+  ${C_BOLD}config${C_RESET}         show the current settings
+  ${C_BOLD}reconfigure${C_RESET}    re-run the setup wizard
+  ${C_BOLD}update${C_RESET}         update core and edge client to the latest release
+  ${C_BOLD}uninstall${C_RESET}      remove the service and $MD_PREFIX
+  ${C_BOLD}version${C_RESET}        show component versions
+
+Root is required for everything except version/help, because the config
+holds the client credential and is mode 600.
+USAGE
+}
+
+need_conf() {
+  [ -r "$MD_CONF" ] || die "cannot read $MD_CONF (try: sudo meridian-cli $*)"
+  md_load_conf
+}
+
+cmd_status() {
+  need_conf status
+  local host state
+  host="$(cat "$MD_RUN/hostname" 2>/dev/null || echo '-')"
+  # run.sh removes the hostname file on exit, so its presence means the
+  # supervisor is alive even when no service manager owns it (--no-service).
+  if md_service_running; then
+    state="${C_GREEN}running${C_RESET}"
+  elif [ "$host" != - ]; then
+    state="${C_GREEN}running${C_RESET} ${C_DIM}(not under a service manager)${C_RESET}"
+  else
+    state="${C_RED}stopped${C_RESET}"
+  fi
+  log ""
+  printf '  %-12s %b\n' service "$state"
+  printf '  %-12s %s\n' mode "$MD_MODE"
+  printf '  %-12s %s\n' remark "${MD_REMARK:-meridian}"
+  printf '  %-12s %s\n' transport "${MD_TRANSPORT:-ws}"
+  printf '  %-12s %s\n' "core chan" "${MD_CORE_CHANNEL:-stable}"
+  printf '  %-12s %s\n' hostname "$host"
+  printf '  %-12s 127.0.0.1:%s\n' origin "$MD_PORT"
+  printf '  %-12s %s\n' "ws path" "$MD_WSPATH"
+  printf '  %-12s %ss\n' heartbeat "$MD_HEARTBEAT"
+  printf '  %-12s %s\n' prefix "$MD_PREFIX"
+  log ""
+  if [ "$MD_MODE" = instant ] && [ "$host" != - ]; then
+    printf '  %sthis hostname changes on every restart%s\n\n' "$C_DIM" "$C_RESET"
+  fi
+}
+
+cmd_link() {
+  need_conf link
+  local host
+  host="$(cat "$MD_RUN/hostname" 2>/dev/null || true)"
+  [ -n "$host" ] || die "no active link — is the service running?"
+  # --full re-emits the URI with the redundant sni/host params spelled out, for
+  # the rare client that does not default them to the address.
+  if [ "${1:-}" = --full ]; then md_build_link "$host" full; printf '\n'; else head -1 "$MD_RUN/link.txt"; fi
+}
+cmd_qr()   { need_conf qr; md_show_link_and_qr; }
+cmd_client(){ need_conf client; [ -r "$MD_ETC/client.json" ] || die "no client config yet"; cat "$MD_ETC/client.json"; }
+
+cmd_start()   { need_root; need_conf start;   md_service_start;   ok "started";   sleep 3; cmd_status; }
+cmd_stop()    { need_root; need_conf stop;    md_service_stop;    ok "stopped"; }
+cmd_restart() { need_root; need_conf restart; md_service_restart; ok "restarted"; sleep 4; cmd_status; }
+
+cmd_log() {
+  need_conf log
+  local follow='' what=daemon f
+  for a in "$@"; do
+    case "$a" in
+      -f|--follow) follow=1 ;;
+      daemon|core|edge|access|error) what="$a" ;;
+    esac
+  done
+  case "$what" in
+    daemon) f="$MD_LOG/daemon.log" ;;
+    core)   f="$MD_LOG/core.log" ;;
+    edge)   f="$MD_LOG/edge.log" ;;
+    access) f="$MD_LOG/access.log" ;;
+    error)  f="$MD_LOG/error.log" ;;
+  esac
+  if [ ! -f "$f" ]; then
+    # systemd captures stdout itself, so the daemon log may only live in the journal.
+    if [ "$what" = daemon ] && [ "$(md_service_kind)" = systemd ]; then
+      if [ -n "$follow" ]; then journalctl -u "$MD_SERVICE_NAME" -f
+      else journalctl -u "$MD_SERVICE_NAME" -n 50 --no-pager; fi
+      return
+    fi
+    die "no log at $f"
+  fi
+  if [ -n "$follow" ]; then tail -f "$f"; else tail -n 50 "$f"; fi
+}
+
+cmd_config() {
+  need_conf config
+  log ""
+  sed 's/^/  /' "$MD_CONF"
+  log ""
+  printf '  %sedit with: sudo meridian-cli reconfigure%s\n\n' "$C_DIM" "$C_RESET"
+}
+
+cmd_reconfigure() {
+  need_write "$MD_CONF"
+  # wizard.sh is sourced, not executed, so it is installed 0644 — test -r not -x.
+  [ -r "$MD_LIB/wizard.sh" ] || die "wizard not installed at $MD_LIB/wizard.sh"
+  # shellcheck disable=SC1091
+  . "$MD_LIB/wizard.sh"
+  md_load_conf 2>/dev/null || true
+  md_wizard
+  md_save_conf
+  md_gen_server
+  # Refresh the cached client config and URI so `link`/`qr` do not keep serving
+  # the pre-reconfigure remark while the link hostname is unchanged.
+  local host
+  host="$(cat "$MD_RUN/hostname" 2>/dev/null || true)"
+  if [ -n "$host" ]; then md_gen_client "$host"; md_write_state "$host"; fi
+  ok "configuration saved"
+  # The remark and URI are already refreshed above; port/UUID/path changes need
+  # the server itself to restart, which only a service manager can do for us.
+  if md_service_running; then
+    info "restarting to apply"
+    md_service_restart; sleep 4; cmd_status
+  elif md_self_running; then
+    warn "meridian is running outside a service manager — restart it yourself to apply server-side changes"
+  fi
+}
+
+cmd_update() {
+  need_write "$MD_BIN"; need_conf update
+  local was=0
+  md_service_running && was=1
+  [ "$was" -eq 1 ] && { info "stopping service"; md_service_stop; }
+  md_need_tools
+  md_fetch_core
+  md_fetch_edge
+  [ "$was" -eq 1 ] && { info "starting service"; md_service_start; sleep 3; cmd_status; }
+  ok "update complete"
+}
+
+cmd_uninstall() {
+  need_root
+  printf '%sThis removes the service and everything under %s.%s\n' "$C_YELLOW" "$MD_PREFIX" "$C_RESET"
+  ask_yn "Really uninstall?" n || { log "cancelled"; return 0; }
+  md_service_uninstall
+  rm -f /usr/local/bin/meridian-cli
+  rm -rf "$MD_PREFIX"
+  ok "uninstalled"
+}
+
+cmd_version() {
+  local xv
+  xv="$(cat "$MD_BIN/.core-version" 2>/dev/null || echo '?')"
+  printf '  core         %s\n' "$xv"
+  printf '  edge         %s\n' "$("$MD_BIN/cloudflared" --version 2>/dev/null | head -1 || echo '?')"
+  printf '  qrencode     %s\n' "$(qrencode --version 2>&1 | head -1 || echo 'not installed')"
+}
+
+case "${1:-help}" in
+  status) cmd_status ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  restart) cmd_restart ;;
+  link) shift; cmd_link "$@" ;;
+  qr) cmd_qr ;;
+  client) cmd_client ;;
+  log|logs) shift; cmd_log "$@" ;;
+  config) cmd_config ;;
+  reconfigure|config-edit) cmd_reconfigure ;;
+  update) cmd_update ;;
+  uninstall) cmd_uninstall ;;
+  version|--version|-v) cmd_version ;;
+  help|--help|-h) usage ;;
+  *) warn "unknown command: $1"; log ""; usage; exit 1 ;;
+esac

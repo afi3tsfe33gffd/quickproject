@@ -1,73 +1,73 @@
 #!/usr/bin/env bash
-# Supervisor: runs xray and cloudflared together and keeps the published
+# Supervisor: runs core and edge client together and keeps the published
 # connection details in sync. This is what the service unit executes.
 #
-# In quick mode the *.trycloudflare.com hostname is re-issued on every start,
+# In instant mode the *.trycloudflare.com hostname is re-issued on every start,
 # so the client config and share URI are regenerated here rather than at
 # install time.
 set -uo pipefail
 
-QT_PREFIX="${QT_PREFIX:-/usr/local/quicktunnel}"
+MD_PREFIX="${MD_PREFIX:-/usr/local/meridian}"
 # shellcheck disable=SC1091
-. "$QT_PREFIX/lib/common.sh"
+. "$MD_PREFIX/lib/common.sh"
 # shellcheck disable=SC1091
-. "$QT_PREFIX/lib/deps.sh"
+. "$MD_PREFIX/lib/deps.sh"
 # shellcheck disable=SC1091
-. "$QT_PREFIX/lib/config.sh"
+. "$MD_PREFIX/lib/config.sh"
 
-qt_load_conf
-mkdir -p "$QT_LOG" "$QT_RUN"
+md_load_conf
+mkdir -p "$MD_LOG" "$MD_RUN"
 
-XRAY_BIN="$(qt_xray_bin)"; CFD_BIN="$(qt_cloudflared_bin)"
-[ -x "$XRAY_BIN" ] || die "xray not found at $QT_BIN/xray"
-[ -x "$CFD_BIN" ]  || die "cloudflared not found at $QT_BIN/cloudflared"
+CORE_BIN="$(md_core_bin)"; EDGE_BIN="$(md_edge_bin)"
+[ -x "$CORE_BIN" ] || die "core not found at $MD_BIN/xray"
+[ -x "$EDGE_BIN" ]  || die "edge client not found at $MD_BIN/cloudflared"
 
-XRAY_PID=''; CFD_PID=''
+CORE_PID=''; EDGE_PID=''
 cleanup() {
-  [ -n "$XRAY_PID" ] && kill "$XRAY_PID" 2>/dev/null
-  [ -n "$CFD_PID" ]  && kill "$CFD_PID"  2>/dev/null
-  rm -f "$QT_RUN/hostname"
+  [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null
+  [ -n "$EDGE_PID" ]  && kill "$EDGE_PID"  2>/dev/null
+  rm -f "$MD_RUN/hostname"
   wait 2>/dev/null
 }
 trap cleanup EXIT INT TERM
 
-qt_gen_server
+md_gen_server
 
-log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting xray on 127.0.0.1:$QT_PORT"
-"$XRAY_BIN" run -c "$QT_ETC/server.json" >>"$QT_LOG/xray.log" 2>&1 &
-XRAY_PID=$!
+log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting core on 127.0.0.1:$MD_PORT"
+"$CORE_BIN" run -c "$MD_ETC/server.json" >>"$MD_LOG/core.log" 2>&1 &
+CORE_PID=$!
 
-if [ "$QT_MODE" = named ]; then
-  log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting named tunnel '$QT_TUNNEL_NAME' -> $QT_HOSTNAME"
-  "$CFD_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$QT_PORT" \
-    --metrics "$QT_METRICS" run "$QT_TUNNEL_NAME" >>"$QT_LOG/tunnel.log" 2>&1 &
-  CFD_PID=$!
-  HOST="$QT_HOSTNAME"
+if [ "$MD_MODE" = fixed ]; then
+  log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting fixed link '$MD_LINK_NAME' -> $MD_HOSTNAME"
+  "$EDGE_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$MD_PORT" \
+    --metrics "$MD_METRICS" run "$MD_LINK_NAME" >>"$MD_LOG/edge.log" 2>&1 &
+  EDGE_PID=$!
+  HOST="$MD_HOSTNAME"
 else
-  log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting quick tunnel"
-  "$CFD_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$QT_PORT" \
-    --metrics "$QT_METRICS" >>"$QT_LOG/tunnel.log" 2>&1 &
-  CFD_PID=$!
-  # cloudflared publishes the assigned hostname on its metrics server; this is
+  log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') starting instant link"
+  "$EDGE_BIN" tunnel --no-autoupdate --url "http://127.0.0.1:$MD_PORT" \
+    --metrics "$MD_METRICS" >>"$MD_LOG/edge.log" 2>&1 &
+  EDGE_PID=$!
+  # The edge client publishes the assigned hostname on its metrics server; this is
   # far more robust than scraping the startup banner out of stderr.
   HOST="$(curl -sf --retry 40 --retry-delay 1 --retry-connrefused --retry-all-errors \
-           --max-time 90 "http://$QT_METRICS/quicktunnel" \
+           --max-time 90 "http://$MD_METRICS/quicktunnel" \
            | sed 's/.*"hostname":"\([^"]*\)".*/\1/')"
   if [ -z "$HOST" ]; then
-    log "ERROR: could not obtain tunnel hostname; see $QT_LOG/tunnel.log"
+    log "ERROR: could not obtain link hostname; see $MD_LOG/edge.log"
     exit 1
   fi
 fi
 
-qt_gen_client "$HOST"
-qt_write_state "$HOST"
+md_gen_client "$HOST"
+md_write_state "$HOST"
 log "$(date -u '+%Y-%m-%dT%H:%M:%SZ') up: https://$HOST"
 
 # If either process dies, exit so the service manager restarts the whole pair.
-# A lone xray with no tunnel (or vice versa) is useless, and in quick mode a
-# cloudflared restart means a new hostname that must be republished.
+# A lone core with no link (or vice versa) is useless, and in instant mode an
+# edge client restart means a new hostname that must be republished.
 while :; do
-  if ! kill -0 "$XRAY_PID" 2>/dev/null; then log "xray exited"; exit 1; fi
-  if ! kill -0 "$CFD_PID"  2>/dev/null; then log "cloudflared exited"; exit 1; fi
+  if ! kill -0 "$CORE_PID" 2>/dev/null; then log "core exited"; exit 1; fi
+  if ! kill -0 "$EDGE_PID"  2>/dev/null; then log "edge client exited"; exit 1; fi
   sleep 5
 done

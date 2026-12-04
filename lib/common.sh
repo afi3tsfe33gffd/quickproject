@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
 # Shared helpers: logging, platform detection, config persistence.
-# Sourced by install.sh, quicktunnel-cli and lib/run.sh.
+# Sourced by install.sh, meridian-cli and lib/run.sh.
 #
 # shellcheck disable=SC2034
-# (the QT_* paths and C_* colours are consumed by the files that source this one,
+# (the MD_* paths and C_* colours are consumed by the files that source this one,
 #  which shellcheck cannot see)
 
-QT_PREFIX="${QT_PREFIX:-/usr/local/quicktunnel}"
-QT_CONF="$QT_PREFIX/etc/quicktunnel.conf"
-QT_BIN="$QT_PREFIX/bin"
-QT_ETC="$QT_PREFIX/etc"
-QT_LOG="$QT_PREFIX/log"
-QT_RUN="$QT_PREFIX/run"
-QT_LIB="$QT_PREFIX/lib"
-QT_SERVICE_NAME="quicktunnel"
-QT_PLIST_LABEL="com.quicktunnel.daemon"
+MD_PREFIX="${MD_PREFIX:-/usr/local/meridian}"
+MD_CONF="$MD_PREFIX/etc/meridian.conf"
+MD_BIN="$MD_PREFIX/bin"
+MD_ETC="$MD_PREFIX/etc"
+MD_LOG="$MD_PREFIX/log"
+MD_RUN="$MD_PREFIX/run"
+MD_LIB="$MD_PREFIX/lib"
+MD_SERVICE_NAME="meridian"
+MD_PLIST_LABEL="com.meridian.daemon"
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
   C_RESET=$'\033[0m'; C_DIM=$'\033[2m'; C_BOLD=$'\033[1m'
@@ -31,7 +31,7 @@ die()   { printf '%sfail%s %s\n' "$C_RED"   "$C_RESET" "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- platform ---
 
-qt_os() {
+md_os() {
   case "$(uname -s)" in
     Linux)  echo linux ;;
     Darwin) echo macos ;;
@@ -39,8 +39,8 @@ qt_os() {
   esac
 }
 
-# Maps uname -m onto the asset suffix used by Xray-core releases.
-qt_arch() {
+# Maps uname -m onto the asset suffix used by core releases.
+md_arch() {
   case "$(uname -m)" in
     x86_64|amd64)  echo 64 ;;
     aarch64|arm64) echo arm64-v8a ;;
@@ -50,8 +50,8 @@ qt_arch() {
   esac
 }
 
-qt_service_kind() {
-  if [ "$(qt_os)" = macos ]; then echo launchd
+md_service_kind() {
+  if [ "$(md_os)" = macos ]; then echo launchd
   elif command -v systemctl >/dev/null 2>&1; then echo systemd
   else echo none
   fi
@@ -70,36 +70,36 @@ need_write() {
 # ------------------------------------------------------------------ config ---
 
 # Config is a plain key=value file so both bash and the service can read it.
-qt_load_conf() {
-  [ -f "$QT_CONF" ] || die "not installed (no $QT_CONF) — run install.sh first"
+md_load_conf() {
+  [ -f "$MD_CONF" ] || die "not installed (no $MD_CONF) — run install.sh first"
   # shellcheck disable=SC1090
-  . "$QT_CONF"
+  . "$MD_CONF"
   # Defaults for keys added after an install, so upgrading does not break
   # on `set -u` when an older config file lacks them.
-  QT_REMARK="${QT_REMARK:-quicktunnel}"
-  QT_TRANSPORT="${QT_TRANSPORT:-ws}"
-  QT_XRAY_CHANNEL="${QT_XRAY_CHANNEL:-stable}"
+  MD_REMARK="${MD_REMARK:-meridian}"
+  MD_TRANSPORT="${MD_TRANSPORT:-ws}"
+  MD_CORE_CHANNEL="${MD_CORE_CHANNEL:-stable}"
 }
 
-qt_save_conf() {
-  mkdir -p "$QT_ETC"
+md_save_conf() {
+  mkdir -p "$MD_ETC"
   umask 077
-  cat > "$QT_CONF" <<CONF
-# quicktunnel configuration — generated $(date -u '+%Y-%m-%dT%H:%M:%SZ')
-QT_MODE=${QT_MODE}
-QT_TRANSPORT=${QT_TRANSPORT}
-QT_XRAY_CHANNEL=${QT_XRAY_CHANNEL}
-QT_PORT=${QT_PORT}
-QT_SOCKS_PORT=${QT_SOCKS_PORT}
-QT_UUID=${QT_UUID}
-QT_WSPATH=${QT_WSPATH}
-QT_REMARK=${QT_REMARK}
-QT_HEARTBEAT=${QT_HEARTBEAT}
-QT_METRICS=${QT_METRICS}
-QT_HOSTNAME=${QT_HOSTNAME:-}
-QT_TUNNEL_NAME=${QT_TUNNEL_NAME:-}
+  cat > "$MD_CONF" <<CONF
+# meridian configuration — generated $(date -u '+%Y-%m-%dT%H:%M:%SZ')
+MD_MODE=${MD_MODE}
+MD_TRANSPORT=${MD_TRANSPORT}
+MD_CORE_CHANNEL=${MD_CORE_CHANNEL}
+MD_PORT=${MD_PORT}
+MD_LOCAL_PORT=${MD_LOCAL_PORT}
+MD_UUID=${MD_UUID}
+MD_WSPATH=${MD_WSPATH}
+MD_REMARK=${MD_REMARK}
+MD_HEARTBEAT=${MD_HEARTBEAT}
+MD_METRICS=${MD_METRICS}
+MD_HOSTNAME=${MD_HOSTNAME:-}
+MD_LINK_NAME=${MD_LINK_NAME:-}
 CONF
-  chmod 600 "$QT_CONF"
+  chmod 600 "$MD_CONF"
 }
 
 # ------------------------------------------------------------------ prompts ---
@@ -185,9 +185,9 @@ port_in_use() {
 
 # True when our own supervisor is up: either a service manager owns it, or
 # run.sh is alive (it writes run/hostname and clears it on exit). Used so the
-# port-in-use check does not flag quicktunnel's own listener during reconfigure.
-qt_self_running() {
-  qt_service_running 2>/dev/null || [ -s "$QT_RUN/hostname" ]
+# port-in-use check does not flag meridian's own listener during reconfigure.
+md_self_running() {
+  md_service_running 2>/dev/null || [ -s "$MD_RUN/hostname" ]
 }
 
 rand_path() { printf '/%s' "$(head -c 9 /dev/urandom | base64 | tr -d '/+=')"; }
